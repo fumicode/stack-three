@@ -15,9 +15,10 @@ export const Phase = {
 };
 
 export class Game {
-  constructor(scene, camera) {
+  constructor(scene, camera, background) {
     this.scene = scene;
     this.camera = camera;
+    this.background = background;
     this.phase = Phase.START;
     this.level = 1;
     this.score = 0;
@@ -64,6 +65,7 @@ export class Game {
     this.score = 0;
     this.towerStack = [];
     this.towerManager.clearAll();
+    this.background.reset();
     this.resetCamera();
     this.startClayPhase();
   }
@@ -206,6 +208,9 @@ export class Game {
 
     this.physics.dispose();
     this.physics = null;
+
+    // 背景レイヤーに通知
+    this.background.onLayerAdded(this.towerStack.length - 1, this.getTowerHeight());
 
     // Adjust camera upward
     this.cameraTargetY = 8 + this.getTowerHeight() * 0.5;

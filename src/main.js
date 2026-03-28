@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { Game } from './game.js';
 import { createScene } from './tower.js';
 import { UI } from './ui.js';
+import { BackgroundLayer } from './background.js';
 
 // Three.js setup
 const container = document.getElementById('three-container');
@@ -45,8 +46,11 @@ scene.add(fillLight);
 // Ground
 createScene(scene);
 
+// Background layer (AI画像はここで管理)
+const background = new BackgroundLayer(scene);
+
 // Game & UI
-const game = new Game(scene, camera);
+const game = new Game(scene, camera, background);
 const ui = new UI(game);
 
 // Resize
@@ -64,6 +68,7 @@ function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
   game.update(dt);
+  background.update(dt);
   ui.update(dt);
   renderer.render(scene, camera);
 }
