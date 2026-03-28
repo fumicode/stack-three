@@ -51,8 +51,9 @@ export class Game {
     // Callbacks for UI
     this.onPhaseChange = null;
 
-    // Camera target for smooth movement
-    this.cameraTargetY = 8;
+    // Camera smooth targets
+    this.cameraTargetPos = { x: 0, y: 4, z: 10 };
+    this.cameraTargetLookAt = { x: 0, y: 1, z: 0 };
   }
 
   setPhase(phase) {
@@ -75,6 +76,9 @@ export class Game {
     this.regions = [];
     this.regionCanvases = [];
     this.pillarSlots = [null, null, null];
+
+    // 粘土操作中に次の背景画像を先読みしておく
+    this.background.prefetch(this.towerStack.length);
 
     const { canvas, ctx } = generateClayShape(this.level);
     this.clayCanvas = canvas;
@@ -116,18 +120,30 @@ export class Game {
     this.setPhase(Phase.PILLAR_ANIM);
   }
 
+  debugSkipToEqualPillars() {
+    // Generate equal 33% pillars, skip clay phase
+    const equalRegions = [
+      { pixels: 1000 },
+      { pixels: 1000 },
+      { pixels: 1000 },
+    ];
+    this.pillarHeights = calculatePillarHeights(equalRegions);
+    this.animTimer = 0;
+    this.setPhase(Phase.PILLAR_ANIM);
+  }
+
   startPillarPlace() {
     this.setPhase(Phase.PILLAR_PLACE);
     this.pillarSlots = [null, null, null];
 
-    const towerH = this.getTowerHeight();
-    this.towerManager.showSlots(towerH, this.pillarHeights);
+    const topPlate = this.getTopPlateState();
+    this.towerManager.showSlots(topPlate);
 
     this.pillarPlacer = new PillarPlacer(
       this.scene,
       this.camera,
       this.pillarHeights,
-      towerH,
+      topPlate,
       (slots) => { this.pillarSlots = slots; }
     );
   }
@@ -154,11 +170,10 @@ export class Game {
   }
 
   getTowerHeight() {
-    let h = 0;
-    for (const layer of this.towerStack) {
-      h += layer.maxHeight + 0.15; // pillar height + plate thickness
-    }
-    return h;
+    if (this.towerStack.length === 0) return 0;
+    const last = this.towerStack[this.towerStack.length - 1];
+    // Use the actual Y position of the top plate from physics
+    return last.plateState.position.y;
   }
 
   update(dt) {
@@ -185,35 +200,36 @@ export class Game {
       this.pillarPlacer.update();
     }
 
-    // Smooth camera
-    const targetY = this.cameraTargetY;
-    this.camera.position.y += (targetY - this.camera.position.y) * 0.05;
-    const lookY = 2 + this.getTowerHeight() * 0.3;
-    this.camera.lookAt(0, lookY, 0);
+    // Camera: always frame the top plate
+    this.updateCamera();
+  }
+
+  getTopPlateState() {
+    const last = this.towerStack[this.towerStack.length - 1];
+    return last ? last.plateState : null;
   }
 
   onPhysicsSuccess() {
     const heights = this.pillarSlots.map(i => this.pillarHeights[i]);
     const maxH = Math.max(...heights);
+    const plateState = this.physics.getPlateState();
     this.towerStack.push({
       heights,
       pillarIndices: [...this.pillarSlots],
       maxHeight: maxH,
+      plateState,
     });
     this.score = this.towerStack.length;
 
     // Solidify physics bodies into static tower
     this.physics.solidify();
-    this.towerManager.addLayer(this.towerStack[this.towerStack.length - 1], this.getTowerHeight());
+    this.towerManager.addLayer(this.towerStack[this.towerStack.length - 1]);
 
     this.physics.dispose();
     this.physics = null;
 
     // 背景レイヤーに通知
     this.background.onLayerAdded(this.towerStack.length - 1, this.getTowerHeight());
-
-    // Adjust camera upward
-    this.cameraTargetY = 8 + this.getTowerHeight() * 0.5;
 
     this.setPhase(Phase.SUCCESS);
   }
@@ -235,8 +251,44 @@ export class Game {
     this.startClayPhase();
   }
 
+  updateCamera() {
+    const topY = this.getTowerHeight();
+
+    // During pillar placement / physics, account for pillar height above the plate
+    let extraHeight = 0;
+    if (this.phase === Phase.PILLAR_PLACE || this.phase === Phase.PHYSICS_SIM) {
+      const maxPillar = this.pillarHeights.length > 0 ? Math.max(...this.pillarHeights) : 0;
+      extraHeight = maxPillar + 0.5; // pillar top + plate that will land on top
+    }
+
+    const visibleTop = topY + extraHeight;
+    const camY = visibleTop + 3;
+    const camZ = 8;
+    const lookY = (topY + visibleTop) * 0.4;
+
+    this.cameraTargetPos = { x: 0, y: camY, z: camZ };
+    this.cameraTargetLookAt = { x: 0, y: lookY, z: 0 };
+
+    // Smooth interpolation
+    const lerp = 0.04;
+    this.camera.position.x += (this.cameraTargetPos.x - this.camera.position.x) * lerp;
+    this.camera.position.y += (this.cameraTargetPos.y - this.camera.position.y) * lerp;
+    this.camera.position.z += (this.cameraTargetPos.z - this.camera.position.z) * lerp;
+
+    // Smooth lookAt via a target point
+    if (!this._lookAtCurrent) {
+      this._lookAtCurrent = { x: 0, y: 1, z: 0 };
+    }
+    this._lookAtCurrent.x += (this.cameraTargetLookAt.x - this._lookAtCurrent.x) * lerp;
+    this._lookAtCurrent.y += (this.cameraTargetLookAt.y - this._lookAtCurrent.y) * lerp;
+    this._lookAtCurrent.z += (this.cameraTargetLookAt.z - this._lookAtCurrent.z) * lerp;
+    this.camera.lookAt(this._lookAtCurrent.x, this._lookAtCurrent.y, this._lookAtCurrent.z);
+  }
+
   resetCamera() {
-    this.cameraTargetY = 8;
-    this.camera.position.set(0, 8, 14);
+    this.cameraTargetPos = { x: 0, y: 4, z: 10 };
+    this.cameraTargetLookAt = { x: 0, y: 1, z: 0 };
+    this.camera.position.set(0, 4, 10);
+    this._lookAtCurrent = { x: 0, y: 1, z: 0 };
   }
 }
