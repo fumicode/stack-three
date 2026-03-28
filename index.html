@@ -1,0 +1,1123 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Stack Three - 粘土バランスパズル</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.19.0/matter.min.js"></script>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #1a1a2e;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 100vh;
+  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+  overflow: hidden;
+}
+canvas {
+  border-radius: 12px;
+  box-shadow: 0 0 40px rgba(0,0,0,0.5);
+}
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const W = 800, H = 700;
+canvas.width = W;
+canvas.height = H;
+
+// ============================================================
+// Game State
+// ============================================================
+const GamePhase = {
+  START: 'start',
+  CLAY_SPLIT: 'clay_split',
+  PILLAR_ANIM: 'pillar_anim',
+  PILLAR_PLACE: 'pillar_place',
+  PHYSICS_SIM: 'physics_sim',
+  SUCCESS: 'success',
+  GAMEOVER: 'gameover',
+};
+
+let state = {
+  phase: GamePhase.START,
+  level: 1,
+  score: 0,
+  clayCanvas: null,
+  clayCtx: null,
+  clayShape: null,
+  splitLines: [],
+  currentLine: null,
+  drawing: false,
+  regions: [],
+  pillarHeights: [],
+  pillarSlots: [null, null, null],
+  draggingPillar: null,
+  draggingPillarIdx: -1,
+  unplacedPillars: [],
+  matterEngine: null,
+  matterBodies: [],
+  physicsTimer: 0,
+  physicsResult: null,
+  towerStack: [],
+  animTimer: 0,
+  animPhase: 0,
+  message: '',
+  messageTimer: 0,
+};
+
+// ============================================================
+// Clay Shape Generation
+// ============================================================
+const CLAY_SIZE = 300;
+const CLAY_OX = (W - CLAY_SIZE) / 2;
+const CLAY_OY = 80;
+
+function generateClayShape(level) {
+  const cv = document.createElement('canvas');
+  cv.width = CLAY_SIZE;
+  cv.height = CLAY_SIZE;
+  const c = cv.getContext('2d');
+
+  const cx = CLAY_SIZE / 2, cy = CLAY_SIZE / 2;
+  const baseRadius = CLAY_SIZE * 0.35;
+  const complexity = Math.min(level, 15);
+  const numPoints = 60;
+  const points = [];
+
+  for (let i = 0; i < numPoints; i++) {
+    const angle = (i / numPoints) * Math.PI * 2;
+    let r = baseRadius;
+    // Add noise layers based on complexity
+    for (let f = 1; f <= complexity; f++) {
+      const amp = (baseRadius * 0.12) / f;
+      const seed = level * 137.5 + f * 53.1;
+      r += amp * Math.sin(angle * (f + 2) + seed);
+    }
+    // Additional random-ish perturbation
+    const seed2 = Math.sin(level * 7.3 + i * 3.7) * 0.5 + 0.5;
+    r += baseRadius * 0.05 * (seed2 - 0.5) * complexity * 0.3;
+    r = Math.max(30, Math.min(CLAY_SIZE / 2 - 5, r));
+    points.push({
+      x: cx + r * Math.cos(angle),
+      y: cy + r * Math.sin(angle),
+    });
+  }
+
+  c.fillStyle = '#d4956b';
+  c.beginPath();
+  c.moveTo(points[0].x, points[0].y);
+  for (let i = 1; i <= points.length; i++) {
+    const p0 = points[(i - 1) % points.length];
+    const p1 = points[i % points.length];
+    const p2 = points[(i + 1) % points.length];
+    const cpx = p1.x;
+    const cpy = p1.y;
+    const ex = (p1.x + p2.x) / 2;
+    const ey = (p1.y + p2.y) / 2;
+    c.quadraticCurveTo(cpx, cpy, ex, ey);
+  }
+  c.closePath();
+  c.fill();
+
+  // Texture
+  c.globalCompositeOperation = 'source-atop';
+  for (let i = 0; i < 2000; i++) {
+    const x = Math.random() * CLAY_SIZE;
+    const y = Math.random() * CLAY_SIZE;
+    c.fillStyle = `rgba(${150 + Math.random()*50}, ${100 + Math.random()*30}, ${80 + Math.random()*20}, 0.15)`;
+    c.fillRect(x, y, 1, 1);
+  }
+  c.globalCompositeOperation = 'source-over';
+
+  // Outline
+  c.strokeStyle = '#8b5e3c';
+  c.lineWidth = 2;
+  c.beginPath();
+  c.moveTo(points[0].x, points[0].y);
+  for (let i = 1; i <= points.length; i++) {
+    const p1 = points[i % points.length];
+    const p2 = points[(i + 1) % points.length];
+    c.quadraticCurveTo(p1.x, p1.y, (p1.x + p2.x) / 2, (p1.y + p2.y) / 2);
+  }
+  c.closePath();
+  c.stroke();
+
+  state.clayCanvas = cv;
+  state.clayCtx = c;
+}
+
+// ============================================================
+// Split Logic
+// ============================================================
+function isClayPixel(x, y) {
+  if (x < 0 || x >= CLAY_SIZE || y < 0 || y >= CLAY_SIZE) return false;
+  const data = state.clayCtx.getImageData(x, y, 1, 1).data;
+  return data[3] > 128;
+}
+
+function splitClayIntoRegions() {
+  // Draw split lines onto a mask canvas
+  const mask = document.createElement('canvas');
+  mask.width = CLAY_SIZE;
+  mask.height = CLAY_SIZE;
+  const mc = mask.getContext('2d');
+
+  // Copy clay as white on black
+  const imgData = state.clayCtx.getImageData(0, 0, CLAY_SIZE, CLAY_SIZE);
+  const labelData = new Int32Array(CLAY_SIZE * CLAY_SIZE);
+  for (let i = 0; i < CLAY_SIZE * CLAY_SIZE; i++) {
+    labelData[i] = imgData.data[i * 4 + 3] > 128 ? -1 : 0; // -1 = clay, 0 = bg
+  }
+
+  // Draw lines as barriers (label = 0)
+  mc.clearRect(0, 0, CLAY_SIZE, CLAY_SIZE);
+  mc.strokeStyle = 'white';
+  mc.lineWidth = 3;
+  for (const line of state.splitLines) {
+    mc.beginPath();
+    mc.moveTo(line.x1, line.y1);
+    mc.lineTo(line.x2, line.y2);
+    mc.stroke();
+  }
+  const lineImg = mc.getImageData(0, 0, CLAY_SIZE, CLAY_SIZE);
+  for (let i = 0; i < CLAY_SIZE * CLAY_SIZE; i++) {
+    if (lineImg.data[i * 4] > 128) {
+      labelData[i] = 0; // barrier
+    }
+  }
+
+  // Flood fill to find regions
+  let regionId = 0;
+  const regions = [];
+  for (let y = 0; y < CLAY_SIZE; y++) {
+    for (let x = 0; x < CLAY_SIZE; x++) {
+      const idx = y * CLAY_SIZE + x;
+      if (labelData[idx] !== -1) continue;
+      regionId++;
+      let count = 0;
+      const queue = [[x, y]];
+      labelData[idx] = regionId;
+      while (queue.length > 0) {
+        const [cx, cy] = queue.pop();
+        count++;
+        for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+          const nx = cx + dx, ny = cy + dy;
+          if (nx < 0 || nx >= CLAY_SIZE || ny < 0 || ny >= CLAY_SIZE) continue;
+          const ni = ny * CLAY_SIZE + nx;
+          if (labelData[ni] === -1) {
+            labelData[ni] = regionId;
+            queue.push([nx, ny]);
+          }
+        }
+      }
+      regions.push({ id: regionId, pixels: count });
+    }
+  }
+
+  // Sort by size descending, take top 3
+  regions.sort((a, b) => b.pixels - a.pixels);
+  const top3 = regions.slice(0, 3);
+
+  // Generate region canvases with different colors
+  const colors = ['#e07040', '#60b060', '#5080d0'];
+  const regionCanvases = [];
+  for (let r = 0; r < Math.min(3, top3.length); r++) {
+    const rc = document.createElement('canvas');
+    rc.width = CLAY_SIZE;
+    rc.height = CLAY_SIZE;
+    const rctx = rc.getContext('2d');
+    const rd = rctx.createImageData(CLAY_SIZE, CLAY_SIZE);
+    const rid = top3[r].id;
+    const col = hexToRgb(colors[r]);
+    for (let i = 0; i < CLAY_SIZE * CLAY_SIZE; i++) {
+      if (labelData[i] === rid) {
+        rd.data[i * 4] = col.r;
+        rd.data[i * 4 + 1] = col.g;
+        rd.data[i * 4 + 2] = col.b;
+        rd.data[i * 4 + 3] = 230;
+      }
+    }
+    rctx.putImageData(rd, 0, 0);
+    regionCanvases.push(rc);
+  }
+
+  state.regions = top3;
+  state.regionCanvases = regionCanvases;
+  return top3.length >= 3;
+}
+
+function hexToRgb(hex) {
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return { r, g, b };
+}
+
+// ============================================================
+// Pillar Heights
+// ============================================================
+function calculatePillarHeights() {
+  const totalPixels = state.regions.reduce((s, r) => s + r.pixels, 0);
+  const maxHeight = 120;
+  const minHeight = 20;
+  const heights = state.regions.slice(0, 3).map(r => {
+    const ratio = r.pixels / totalPixels;
+    return minHeight + ratio * (maxHeight - minHeight) * 3;
+  });
+  // Clamp
+  state.pillarHeights = heights.map(h => Math.max(minHeight, Math.min(maxHeight, h)));
+}
+
+// ============================================================
+// Pillar Placement
+// ============================================================
+const TOWER_BASE_Y = H - 60;
+const PLATE_RADIUS = 100;
+const SLOT_POSITIONS = [
+  { x: W / 2 - 60, y: 0 },
+  { x: W / 2 + 60, y: 0 },
+  { x: W / 2, y: 0 - 90 },
+];
+
+function getSlotWorldPositions(stackHeight) {
+  const baseY = TOWER_BASE_Y - stackHeight;
+  return SLOT_POSITIONS.map(s => ({
+    x: s.x + s.y * 0, // horizontal offset from center
+    y: baseY,
+    ox: s.x,
+  }));
+}
+
+function getTowerHeight() {
+  let h = 0;
+  for (const layer of state.towerStack) {
+    h += layer.maxPillarHeight + 10; // pillar + plate thickness
+  }
+  return h;
+}
+
+// ============================================================
+// Physics Simulation with Matter.js
+// ============================================================
+function startPhysicsSimulation() {
+  const { Engine, Bodies, Composite, Body, Constraint } = Matter;
+  const engine = Engine.create({ gravity: { x: 0, y: 1 } });
+  state.matterEngine = engine;
+
+  const towerH = getTowerHeight();
+  const baseY = TOWER_BASE_Y;
+
+  // Ground
+  const ground = Bodies.rectangle(W / 2, H - 10, W, 40, { isStatic: true, friction: 1 });
+  Composite.add(engine.world, ground);
+
+  // Build existing tower layers as static
+  let currentY = baseY;
+  // Base platform (static, ground level)
+  const basePlate = Bodies.circle(W / 2, currentY, PLATE_RADIUS, {
+    isStatic: true, friction: 0.8,
+    render: { fillStyle: '#888' }
+  });
+  Composite.add(engine.world, basePlate);
+
+  for (let i = 0; i < state.towerStack.length; i++) {
+    const layer = state.towerStack[i];
+    // Pillars (static for old layers)
+    for (let j = 0; j < 3; j++) {
+      const slot = SLOT_POSITIONS[j];
+      const ph = layer.heights[j];
+      const pillar = Bodies.rectangle(
+        slot.x, currentY - ph / 2, 16, ph,
+        { isStatic: true, friction: 0.8 }
+      );
+      Composite.add(engine.world, pillar);
+    }
+    currentY -= layer.maxPillarHeight;
+    // Plate
+    const plate = Bodies.circle(W / 2, currentY, PLATE_RADIUS, {
+      isStatic: true, friction: 0.8,
+    });
+    Composite.add(engine.world, plate);
+    currentY -= 10;
+  }
+
+  // Current layer - pillars are dynamic but constrained vertically
+  const newPillars = [];
+  const heights = state.pillarSlots.map((idx, slotIdx) => {
+    return idx !== null ? state.pillarHeights[idx] : 40;
+  });
+
+  for (let j = 0; j < 3; j++) {
+    const slot = SLOT_POSITIONS[j];
+    const ph = heights[j];
+    const pillar = Bodies.rectangle(
+      slot.x, currentY - ph / 2, 16, ph,
+      { friction: 0.8, frictionStatic: 1, density: 0.01 }
+    );
+    // Constrain X position (pillar stays vertical at slot)
+    const constraint = Constraint.create({
+      pointA: { x: slot.x, y: currentY },
+      bodyB: pillar,
+      pointB: { x: 0, y: ph / 2 },
+      stiffness: 1,
+      length: 0,
+    });
+    Composite.add(engine.world, [pillar, constraint]);
+    newPillars.push(pillar);
+  }
+
+  // New plate on top of pillars
+  const maxH = Math.max(...heights);
+  const newPlateY = currentY - maxH - 5;
+  const newPlate = Bodies.circle(W / 2, newPlateY, PLATE_RADIUS, {
+    friction: 0.8, frictionStatic: 1, density: 0.005,
+    restitution: 0.1,
+  });
+  Composite.add(engine.world, newPlate);
+
+  state.simPlate = newPlate;
+  state.simPillars = newPillars;
+  state.simBaseY = currentY;
+  state.simHeights = heights;
+  state.physicsTimer = 0;
+  state.physicsResult = null;
+}
+
+function updatePhysics(dt) {
+  if (!state.matterEngine) return;
+  Matter.Engine.update(state.matterEngine, dt * 1000);
+  state.physicsTimer += dt;
+
+  const plate = state.simPlate;
+  if (!plate) return;
+
+  // Check if plate has fallen too far or tilted too much
+  const towerH = getTowerHeight();
+  const expectedY = TOWER_BASE_Y - towerH - state.simHeights.reduce((a, b) => Math.max(a, b), 0) - 5;
+  const fallen = plate.position.y > expectedY + 60;
+  const tilted = Math.abs(plate.angle) > 0.5;
+
+  if (fallen || tilted) {
+    state.physicsResult = 'fail';
+  } else if (state.physicsTimer > 2.5) {
+    // Check stability: plate hasn't moved much
+    const velMag = Math.sqrt(plate.velocity.x ** 2 + plate.velocity.y ** 2);
+    const angVel = Math.abs(plate.angularVelocity);
+    if (velMag < 0.5 && angVel < 0.05) {
+      state.physicsResult = 'success';
+    } else if (state.physicsTimer > 5) {
+      state.physicsResult = velMag < 2 ? 'success' : 'fail';
+    }
+  }
+}
+
+// ============================================================
+// Rendering
+// ============================================================
+function drawRoundedRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.arcTo(x + w, y, x + w, y + r, r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+  ctx.lineTo(x + r, y + h);
+  ctx.arcTo(x, y + h, x, y + h - r, r);
+  ctx.lineTo(x, y + r);
+  ctx.arcTo(x, y, x + r, y, r);
+  ctx.closePath();
+}
+
+function drawButton(text, x, y, w, h, hover) {
+  ctx.save();
+  const grad = ctx.createLinearGradient(x, y, x, y + h);
+  grad.addColorStop(0, hover ? '#ff8855' : '#ff6633');
+  grad.addColorStop(1, hover ? '#cc5522' : '#cc4411');
+  ctx.fillStyle = grad;
+  drawRoundedRect(x, y, w, h, 10);
+  ctx.fill();
+  ctx.strokeStyle = '#ffaa77';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 22px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, x + w / 2, y + h / 2);
+  ctx.restore();
+}
+
+function render() {
+  // Background
+  const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+  bgGrad.addColorStop(0, '#1a1a2e');
+  bgGrad.addColorStop(1, '#16213e');
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  switch (state.phase) {
+    case GamePhase.START: renderStart(); break;
+    case GamePhase.CLAY_SPLIT: renderClaySplit(); break;
+    case GamePhase.PILLAR_ANIM: renderPillarAnim(); break;
+    case GamePhase.PILLAR_PLACE: renderPillarPlace(); break;
+    case GamePhase.PHYSICS_SIM: renderPhysicsSim(); break;
+    case GamePhase.SUCCESS: renderSuccess(); break;
+    case GamePhase.GAMEOVER: renderGameOver(); break;
+  }
+
+  // Score display
+  if (state.phase !== GamePhase.START) {
+    ctx.save();
+    ctx.fillStyle = '#ffffff88';
+    ctx.font = '16px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(`レベル: ${state.level}  スコア: ${state.score}`, 20, 20);
+    ctx.restore();
+  }
+
+  // Message
+  if (state.messageTimer > 0) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, state.messageTimer);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 24px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(state.message, W / 2, H / 2);
+    ctx.restore();
+  }
+}
+
+function renderStart() {
+  ctx.save();
+
+  // Title
+  ctx.fillStyle = '#ff8855';
+  ctx.font = 'bold 64px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('Stack Three', W / 2, 200);
+
+  ctx.fillStyle = '#aab';
+  ctx.font = '20px sans-serif';
+  ctx.fillText('粘土を分割して、柱を立て、バランスよく積み上げよう！', W / 2, 270);
+
+  // Instructions
+  ctx.font = '16px sans-serif';
+  ctx.fillStyle = '#889';
+  const instructions = [
+    '1. ランダムな粘土図形を2本の線で3つに分割',
+    '2. 分割された面積が柱の高さになる',
+    '3. 3本の柱を台の上に配置',
+    '4. バランスが取れれば次のレベルへ！',
+  ];
+  instructions.forEach((t, i) => {
+    ctx.fillText(t, W / 2, 330 + i * 30);
+  });
+
+  drawButton('スタート', W / 2 - 80, 480, 160, 50, isHoveringStart);
+  ctx.restore();
+}
+
+function renderClaySplit() {
+  ctx.save();
+
+  // Instructions
+  ctx.fillStyle = '#ccd';
+  ctx.font = '18px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(
+    state.splitLines.length < 2
+      ? `線を描いて粘土を3つに分割してください（${state.splitLines.length}/2本）`
+      : '分割完了！',
+    W / 2, 50
+  );
+
+  // Draw clay
+  if (state.clayCanvas) {
+    ctx.drawImage(state.clayCanvas, CLAY_OX, CLAY_OY);
+  }
+
+  // Draw existing split lines
+  ctx.strokeStyle = '#ff4444';
+  ctx.lineWidth = 3;
+  for (const line of state.splitLines) {
+    ctx.beginPath();
+    ctx.moveTo(CLAY_OX + line.x1, CLAY_OY + line.y1);
+    ctx.lineTo(CLAY_OX + line.x2, CLAY_OY + line.y2);
+    ctx.stroke();
+  }
+
+  // Draw current line being drawn
+  if (state.currentLine) {
+    ctx.strokeStyle = '#ff444488';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 5]);
+    ctx.beginPath();
+    ctx.moveTo(CLAY_OX + state.currentLine.x1, CLAY_OY + state.currentLine.y1);
+    ctx.lineTo(CLAY_OX + state.currentLine.x2, CLAY_OY + state.currentLine.y2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Draw colored regions if split complete
+  if (state.splitLines.length === 2 && state.regionCanvases) {
+    for (const rc of state.regionCanvases) {
+      ctx.globalAlpha = 0.6;
+      ctx.drawImage(rc, CLAY_OX, CLAY_OY);
+    }
+    ctx.globalAlpha = 1;
+
+    // Show area ratios
+    if (state.regions.length >= 3) {
+      const total = state.regions[0].pixels + state.regions[1].pixels + state.regions[2].pixels;
+      const colors = ['#ff8060', '#80d080', '#6090e0'];
+      for (let i = 0; i < 3; i++) {
+        const pct = ((state.regions[i].pixels / total) * 100).toFixed(1);
+        ctx.fillStyle = colors[i];
+        ctx.font = 'bold 18px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(`${pct}%`, CLAY_OX + CLAY_SIZE + 60, CLAY_OY + 40 + i * 35);
+      }
+    }
+
+    drawButton('決定', W / 2 - 60, CLAY_OY + CLAY_SIZE + 30, 120, 45, isHoveringConfirm);
+  }
+
+  // Reset button
+  if (state.splitLines.length > 0) {
+    drawButton('やり直し', W - 140, CLAY_OY, 120, 36, isHoveringReset);
+  }
+
+  ctx.restore();
+}
+
+function renderPillarAnim() {
+  ctx.save();
+  ctx.fillStyle = '#ccd';
+  ctx.font = '18px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('柱を生成中...', W / 2, 50);
+
+  const colors = ['#e07040', '#60b060', '#5080d0'];
+  const t = Math.min(1, state.animTimer / 1.5);
+
+  for (let i = 0; i < 3; i++) {
+    const h = state.pillarHeights[i] * t;
+    const x = W / 2 - 120 + i * 120;
+    const y = H / 2 + 60;
+
+    // Pillar
+    ctx.fillStyle = colors[i];
+    drawRoundedRect(x - 12, y - h, 24, h, 4);
+    ctx.fill();
+
+    // Label
+    ctx.fillStyle = '#fff';
+    ctx.font = '14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(`${state.pillarHeights[i].toFixed(0)}px`, x, y + 20);
+  }
+
+  ctx.restore();
+}
+
+function renderPillarPlace() {
+  ctx.save();
+  ctx.fillStyle = '#ccd';
+  ctx.font = '18px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('柱を3つの位置にドラッグして配置してください', W / 2, 30);
+
+  const towerH = getTowerHeight();
+  const baseY = TOWER_BASE_Y - towerH;
+
+  // Draw existing tower
+  renderTowerStatic(baseY);
+
+  // Draw base plate
+  ctx.fillStyle = '#667';
+  ctx.beginPath();
+  ctx.ellipse(W / 2, baseY, PLATE_RADIUS, 15, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#888';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Draw slot positions
+  for (let i = 0; i < 3; i++) {
+    const slot = SLOT_POSITIONS[i];
+    ctx.fillStyle = state.pillarSlots[i] !== null ? '#4a4' : '#555';
+    ctx.strokeStyle = '#888';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(slot.x, baseY, 15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Draw placed pillar
+    if (state.pillarSlots[i] !== null) {
+      const pIdx = state.pillarSlots[i];
+      const h = state.pillarHeights[pIdx];
+      const colors = ['#e07040', '#60b060', '#5080d0'];
+      ctx.fillStyle = colors[pIdx];
+      drawRoundedRect(slot.x - 10, baseY - h, 20, h, 3);
+      ctx.fill();
+    }
+  }
+
+  // Draw unplaced pillars (draggable area)
+  const colors = ['#e07040', '#60b060', '#5080d0'];
+  for (let i = 0; i < state.unplacedPillars.length; i++) {
+    const up = state.unplacedPillars[i];
+    if (up.placed) continue;
+    const h = state.pillarHeights[up.idx];
+    const x = up.dragX || (100 + i * 80);
+    const y = up.dragY || (H - 150);
+    ctx.fillStyle = colors[up.idx];
+    drawRoundedRect(x - 12, y - h, 24, h, 4);
+    ctx.fill();
+    ctx.strokeStyle = '#fff8';
+    ctx.lineWidth = 1;
+    drawRoundedRect(x - 12, y - h, 24, h, 4);
+    ctx.stroke();
+  }
+
+  // Confirm button (only if all placed)
+  const allPlaced = state.pillarSlots.every(s => s !== null);
+  if (allPlaced) {
+    drawButton('バランステスト！', W / 2 - 100, H - 60, 200, 45, isHoveringTest);
+  }
+
+  ctx.restore();
+}
+
+function renderTowerStatic(belowY) {
+  ctx.save();
+  let y = TOWER_BASE_Y;
+
+  for (let i = 0; i < state.towerStack.length; i++) {
+    const layer = state.towerStack[i];
+
+    // Plate
+    ctx.fillStyle = '#556';
+    ctx.beginPath();
+    ctx.ellipse(W / 2, y, PLATE_RADIUS, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#778';
+    ctx.stroke();
+
+    // Pillars
+    const colors = ['#e07040', '#60b060', '#5080d0'];
+    for (let j = 0; j < 3; j++) {
+      const slot = SLOT_POSITIONS[j];
+      const ph = layer.heights[j];
+      ctx.fillStyle = colors[layer.pillarIndices[j]];
+      drawRoundedRect(slot.x - 8, y - ph, 16, ph, 2);
+      ctx.fill();
+    }
+    y -= layer.maxPillarHeight;
+
+    // Top plate
+    ctx.fillStyle = '#667';
+    ctx.beginPath();
+    ctx.ellipse(W / 2, y, PLATE_RADIUS, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#889';
+    ctx.stroke();
+
+    y -= 10;
+  }
+
+  ctx.restore();
+}
+
+function renderPhysicsSim() {
+  ctx.save();
+  ctx.fillStyle = '#ccd';
+  ctx.font = '18px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('バランス判定中...', W / 2, 30);
+
+  // Draw ground
+  ctx.fillStyle = '#334';
+  ctx.fillRect(0, H - 30, W, 30);
+
+  // Draw existing tower
+  renderTowerStatic(TOWER_BASE_Y);
+
+  const baseY = state.simBaseY;
+  const colors = ['#e07040', '#60b060', '#5080d0'];
+
+  // Draw sim pillars
+  if (state.simPillars) {
+    for (let j = 0; j < 3; j++) {
+      const body = state.simPillars[j];
+      const h = state.simHeights[j];
+      ctx.save();
+      ctx.translate(body.position.x, body.position.y);
+      ctx.rotate(body.angle);
+      ctx.fillStyle = colors[state.pillarSlots[j]];
+      drawRoundedRect(-8, -h / 2, 16, h, 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // Draw sim plate
+  if (state.simPlate) {
+    const plate = state.simPlate;
+    ctx.save();
+    ctx.translate(plate.position.x, plate.position.y);
+    ctx.rotate(plate.angle);
+    ctx.fillStyle = state.physicsResult === 'fail' ? '#a33' : '#667';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, PLATE_RADIUS, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#889';
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+function renderSuccess() {
+  ctx.save();
+
+  renderTowerStatic(TOWER_BASE_Y);
+
+  ctx.fillStyle = '#5f5';
+  ctx.font = 'bold 36px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('成功！', W / 2, 100);
+
+  ctx.fillStyle = '#aab';
+  ctx.font = '20px sans-serif';
+  ctx.fillText(`レベル ${state.level} クリア！`, W / 2, 150);
+
+  drawButton('次のレベルへ', W / 2 - 90, 200, 180, 45, isHoveringNext);
+  ctx.restore();
+}
+
+function renderGameOver() {
+  ctx.save();
+
+  ctx.fillStyle = '#f55';
+  ctx.font = 'bold 48px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('ゲームオーバー', W / 2, 200);
+
+  ctx.fillStyle = '#aab';
+  ctx.font = '24px sans-serif';
+  ctx.fillText(`最終スコア: ${state.score}`, W / 2, 270);
+  ctx.fillText(`到達レベル: ${state.level}`, W / 2, 310);
+
+  drawButton('もう一度', W / 2 - 80, 380, 160, 50, isHoveringRetry);
+  ctx.restore();
+}
+
+// ============================================================
+// Input Handling
+// ============================================================
+let mouseX = 0, mouseY = 0;
+let mouseDown = false;
+let isHoveringStart = false;
+let isHoveringConfirm = false;
+let isHoveringReset = false;
+let isHoveringTest = false;
+let isHoveringNext = false;
+let isHoveringRetry = false;
+
+function inRect(mx, my, x, y, w, h) {
+  return mx >= x && mx <= x + w && my >= y && my <= y + h;
+}
+
+canvas.addEventListener('mousemove', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  mouseX = (e.clientX - rect.left) * (W / rect.width);
+  mouseY = (e.clientY - rect.top) * (H / rect.height);
+
+  // Update hover states
+  isHoveringStart = state.phase === GamePhase.START && inRect(mouseX, mouseY, W/2-80, 480, 160, 50);
+  isHoveringConfirm = state.phase === GamePhase.CLAY_SPLIT && inRect(mouseX, mouseY, W/2-60, CLAY_OY+CLAY_SIZE+30, 120, 45);
+  isHoveringReset = state.phase === GamePhase.CLAY_SPLIT && inRect(mouseX, mouseY, W-140, CLAY_OY, 120, 36);
+  isHoveringTest = state.phase === GamePhase.PILLAR_PLACE && inRect(mouseX, mouseY, W/2-100, H-60, 200, 45);
+  isHoveringNext = state.phase === GamePhase.SUCCESS && inRect(mouseX, mouseY, W/2-90, 200, 180, 45);
+  isHoveringRetry = state.phase === GamePhase.GAMEOVER && inRect(mouseX, mouseY, W/2-80, 380, 160, 50);
+
+  // Clay split drawing
+  if (state.phase === GamePhase.CLAY_SPLIT && state.drawing && state.splitLines.length < 2) {
+    const lx = mouseX - CLAY_OX;
+    const ly = mouseY - CLAY_OY;
+    state.currentLine.x2 = lx;
+    state.currentLine.y2 = ly;
+  }
+
+  // Pillar dragging
+  if (state.phase === GamePhase.PILLAR_PLACE && state.draggingPillar !== null) {
+    state.draggingPillar.dragX = mouseX;
+    state.draggingPillar.dragY = mouseY;
+  }
+});
+
+canvas.addEventListener('mousedown', (e) => {
+  mouseDown = true;
+  const rect = canvas.getBoundingClientRect();
+  mouseX = (e.clientX - rect.left) * (W / rect.width);
+  mouseY = (e.clientY - rect.top) * (H / rect.height);
+
+  if (state.phase === GamePhase.START) {
+    if (isHoveringStart) startGame();
+  } else if (state.phase === GamePhase.CLAY_SPLIT) {
+    if (isHoveringReset && state.splitLines.length > 0) {
+      state.splitLines = [];
+      state.regions = [];
+      state.regionCanvases = [];
+      generateClayShape(state.level);
+      return;
+    }
+    if (isHoveringConfirm && state.splitLines.length === 2 && state.regions.length >= 3) {
+      calculatePillarHeights();
+      state.phase = GamePhase.PILLAR_ANIM;
+      state.animTimer = 0;
+      return;
+    }
+    if (state.splitLines.length < 2) {
+      const lx = mouseX - CLAY_OX;
+      const ly = mouseY - CLAY_OY;
+      state.drawing = true;
+      state.currentLine = { x1: lx, y1: ly, x2: lx, y2: ly };
+    }
+  } else if (state.phase === GamePhase.PILLAR_PLACE) {
+    if (isHoveringTest && state.pillarSlots.every(s => s !== null)) {
+      state.phase = GamePhase.PHYSICS_SIM;
+      startPhysicsSimulation();
+      return;
+    }
+
+    // Check if clicking on unplaced pillar
+    for (let i = state.unplacedPillars.length - 1; i >= 0; i--) {
+      const up = state.unplacedPillars[i];
+      if (up.placed) continue;
+      const h = state.pillarHeights[up.idx];
+      const px = up.dragX || (100 + i * 80);
+      const py = up.dragY || (H - 150);
+      if (mouseX >= px - 20 && mouseX <= px + 20 && mouseY >= py - h - 10 && mouseY <= py + 10) {
+        state.draggingPillar = up;
+        state.draggingPillarIdx = i;
+        up.dragX = mouseX;
+        up.dragY = mouseY;
+        break;
+      }
+    }
+
+    // Check if clicking on placed pillar (to remove it)
+    if (!state.draggingPillar) {
+      const towerH = getTowerHeight();
+      const baseY = TOWER_BASE_Y - towerH;
+      for (let i = 0; i < 3; i++) {
+        if (state.pillarSlots[i] === null) continue;
+        const slot = SLOT_POSITIONS[i];
+        if (Math.abs(mouseX - slot.x) < 20 && mouseY < baseY && mouseY > baseY - state.pillarHeights[state.pillarSlots[i]] - 10) {
+          // Remove from slot
+          const pIdx = state.pillarSlots[i];
+          state.pillarSlots[i] = null;
+          const up = state.unplacedPillars.find(u => u.idx === pIdx);
+          if (up) {
+            up.placed = false;
+            up.dragX = mouseX;
+            up.dragY = mouseY;
+            state.draggingPillar = up;
+          }
+          break;
+        }
+      }
+    }
+  } else if (state.phase === GamePhase.SUCCESS) {
+    if (isHoveringNext) nextLevel();
+  } else if (state.phase === GamePhase.GAMEOVER) {
+    if (isHoveringRetry) resetGame();
+  }
+});
+
+canvas.addEventListener('mouseup', (e) => {
+  mouseDown = false;
+
+  if (state.phase === GamePhase.CLAY_SPLIT && state.drawing) {
+    state.drawing = false;
+    if (state.currentLine && state.splitLines.length < 2) {
+      // Extend line to cross entire clay
+      const line = extendLine(state.currentLine);
+      state.splitLines.push(line);
+      state.currentLine = null;
+
+      if (state.splitLines.length === 2) {
+        const ok = splitClayIntoRegions();
+        if (!ok) {
+          state.splitLines.pop();
+          state.message = '3つの領域に分割できませんでした。もう一度お試しください。';
+          state.messageTimer = 2;
+        }
+      }
+    }
+  }
+
+  if (state.phase === GamePhase.PILLAR_PLACE && state.draggingPillar) {
+    // Check if near a slot
+    const towerH = getTowerHeight();
+    const baseY = TOWER_BASE_Y - towerH;
+    let placed = false;
+    for (let i = 0; i < 3; i++) {
+      if (state.pillarSlots[i] !== null) continue;
+      const slot = SLOT_POSITIONS[i];
+      const dist = Math.sqrt((mouseX - slot.x) ** 2 + (mouseY - baseY) ** 2);
+      if (dist < 40) {
+        state.pillarSlots[i] = state.draggingPillar.idx;
+        state.draggingPillar.placed = true;
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      // Reset position
+      state.draggingPillar.dragX = null;
+      state.draggingPillar.dragY = null;
+    }
+    state.draggingPillar = null;
+  }
+});
+
+function extendLine(line) {
+  // Extend the line to span across the entire clay canvas area
+  const dx = line.x2 - line.x1;
+  const dy = line.y2 - line.y1;
+  const len = Math.sqrt(dx * dx + dy * dy);
+  if (len < 5) {
+    // Too short, make horizontal
+    return { x1: -10, y1: line.y1, x2: CLAY_SIZE + 10, y2: line.y1 };
+  }
+  const nx = dx / len;
+  const ny = dy / len;
+  const ext = CLAY_SIZE * 2;
+  return {
+    x1: line.x1 - nx * ext,
+    y1: line.y1 - ny * ext,
+    x2: line.x2 + nx * ext,
+    y2: line.y2 + ny * ext,
+  };
+}
+
+// ============================================================
+// Game Logic
+// ============================================================
+function startGame() {
+  state.phase = GamePhase.CLAY_SPLIT;
+  state.level = 1;
+  state.score = 0;
+  state.towerStack = [];
+  state.splitLines = [];
+  state.regions = [];
+  state.regionCanvases = [];
+  generateClayShape(state.level);
+}
+
+function resetGame() {
+  state.phase = GamePhase.START;
+  state.level = 1;
+  state.score = 0;
+  state.towerStack = [];
+}
+
+function nextLevel() {
+  state.level++;
+  state.phase = GamePhase.CLAY_SPLIT;
+  state.splitLines = [];
+  state.regions = [];
+  state.regionCanvases = [];
+  state.pillarSlots = [null, null, null];
+  state.unplacedPillars = [];
+  generateClayShape(state.level);
+}
+
+function transitionToPillarPlace() {
+  state.phase = GamePhase.PILLAR_PLACE;
+  state.pillarSlots = [null, null, null];
+  state.unplacedPillars = [
+    { idx: 0, placed: false, dragX: null, dragY: null },
+    { idx: 1, placed: false, dragX: null, dragY: null },
+    { idx: 2, placed: false, dragX: null, dragY: null },
+  ];
+}
+
+// ============================================================
+// Game Loop
+// ============================================================
+let lastTime = 0;
+
+function gameLoop(timestamp) {
+  const dt = Math.min(0.05, (timestamp - lastTime) / 1000);
+  lastTime = timestamp;
+
+  // Update
+  if (state.messageTimer > 0) state.messageTimer -= dt;
+
+  if (state.phase === GamePhase.PILLAR_ANIM) {
+    state.animTimer += dt;
+    if (state.animTimer > 2) {
+      transitionToPillarPlace();
+    }
+  }
+
+  if (state.phase === GamePhase.PHYSICS_SIM) {
+    updatePhysics(dt);
+    if (state.physicsResult === 'success') {
+      // Add to tower stack
+      const maxH = Math.max(...state.pillarHeights);
+      state.towerStack.push({
+        heights: state.pillarSlots.map(i => state.pillarHeights[i]),
+        pillarIndices: [...state.pillarSlots],
+        maxPillarHeight: Math.max(...state.pillarSlots.map(i => state.pillarHeights[i])),
+      });
+      state.score = state.towerStack.length;
+      state.phase = GamePhase.SUCCESS;
+      state.matterEngine = null;
+    } else if (state.physicsResult === 'fail') {
+      state.phase = GamePhase.GAMEOVER;
+      state.matterEngine = null;
+    }
+  }
+
+  render();
+  requestAnimationFrame(gameLoop);
+}
+
+requestAnimationFrame(gameLoop);
+
+// Touch support
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  const touch = e.touches[0];
+  canvas.dispatchEvent(new MouseEvent('mousedown', {
+    clientX: touch.clientX, clientY: touch.clientY
+  }));
+});
+canvas.addEventListener('touchmove', (e) => {
+  e.preventDefault();
+  const touch = e.touches[0];
+  canvas.dispatchEvent(new MouseEvent('mousemove', {
+    clientX: touch.clientX, clientY: touch.clientY
+  }));
+});
+canvas.addEventListener('touchend', (e) => {
+  e.preventDefault();
+  canvas.dispatchEvent(new MouseEvent('mouseup', {}));
+});
+</script>
+</body>
+</html>
