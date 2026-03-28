@@ -73,7 +73,7 @@ async function _generate(layerIndex) {
   }
 
   // --- Step 2: DALL-E 3 で画像生成 ---
-  const imgRes = await fetch('https://api.openai.com/v1/images/generate', {
+  const imgRes = await fetch('https://api.openai.com/v1/images/generations', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
