@@ -3,6 +3,7 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 
 export default defineConfig({
   plugins: [viteSingleFile()],
+  envPrefix: ['VITE_', 'OPENAI_'],
   build: {
     target: 'esnext',
     assetsInlineLimit: 100000000,
