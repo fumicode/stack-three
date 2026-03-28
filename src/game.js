@@ -120,14 +120,14 @@ export class Game {
     this.setPhase(Phase.PILLAR_PLACE);
     this.pillarSlots = [null, null, null];
 
-    const towerH = this.getTowerHeight();
-    this.towerManager.showSlots(towerH, this.pillarHeights);
+    const topPlate = this.getTopPlateState();
+    this.towerManager.showSlots(topPlate);
 
     this.pillarPlacer = new PillarPlacer(
       this.scene,
       this.camera,
       this.pillarHeights,
-      towerH,
+      topPlate,
       (slots) => { this.pillarSlots = slots; }
     );
   }
@@ -154,11 +154,10 @@ export class Game {
   }
 
   getTowerHeight() {
-    let h = 0;
-    for (const layer of this.towerStack) {
-      h += layer.maxHeight + 0.15; // pillar height + plate thickness
-    }
-    return h;
+    if (this.towerStack.length === 0) return 0;
+    const last = this.towerStack[this.towerStack.length - 1];
+    // Use the actual Y position of the top plate from physics
+    return last.plateState.position.y;
   }
 
   update(dt) {
@@ -192,19 +191,26 @@ export class Game {
     this.camera.lookAt(0, lookY, 0);
   }
 
+  getTopPlateState() {
+    const last = this.towerStack[this.towerStack.length - 1];
+    return last ? last.plateState : null;
+  }
+
   onPhysicsSuccess() {
     const heights = this.pillarSlots.map(i => this.pillarHeights[i]);
     const maxH = Math.max(...heights);
+    const plateState = this.physics.getPlateState();
     this.towerStack.push({
       heights,
       pillarIndices: [...this.pillarSlots],
       maxHeight: maxH,
+      plateState,
     });
     this.score = this.towerStack.length;
 
     // Solidify physics bodies into static tower
     this.physics.solidify();
-    this.towerManager.addLayer(this.towerStack[this.towerStack.length - 1], this.getTowerHeight());
+    this.towerManager.addLayer(this.towerStack[this.towerStack.length - 1]);
 
     this.physics.dispose();
     this.physics = null;

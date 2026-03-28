@@ -15,17 +15,34 @@ export class PhysicsSimulation {
     this.world.defaultContactMaterial.friction = 0.8;
     this.world.defaultContactMaterial.restitution = 0.1;
 
-    const baseY = PLATE_THICKNESS + towerHeight;
+    // Get the top plate state from previous layer (may be tilted)
+    const lastLayer = towerStack.length > 0 ? towerStack[towerStack.length - 1] : null;
+    const topPlate = lastLayer ? lastLayer.plateState : null;
 
-    // Static ground body (represents the base plate + all existing tower)
+    // Base plate position/rotation
+    let platePos, plateQuat;
+    if (topPlate) {
+      platePos = new CANNON.Vec3(topPlate.position.x, topPlate.position.y, topPlate.position.z);
+      plateQuat = new CANNON.Quaternion(topPlate.quaternion.x, topPlate.quaternion.y, topPlate.quaternion.z, topPlate.quaternion.w);
+    } else {
+      platePos = new CANNON.Vec3(0, PLATE_THICKNESS / 2, 0);
+      plateQuat = new CANNON.Quaternion(0, 0, 0, 1);
+    }
+
+    // Static ground body — the tilted top plate of previous layer
     const groundBody = new CANNON.Body({
       mass: 0,
-      shape: new CANNON.Box(new CANNON.Vec3(PLATE_RADIUS, PLATE_THICKNESS / 2, PLATE_RADIUS)),
-      position: new CANNON.Vec3(0, baseY - PLATE_THICKNESS / 2, 0),
+      shape: new CANNON.Cylinder(PLATE_RADIUS, PLATE_RADIUS, PLATE_THICKNESS, 24),
+      position: platePos,
+      quaternion: plateQuat,
     });
     this.world.addBody(groundBody);
 
-    // Create pillar bodies (constrained to stay vertical at slot positions)
+    // Transform slot positions onto the tilted plate surface
+    const threeQuat = new THREE.Quaternion(plateQuat.x, plateQuat.y, plateQuat.z, plateQuat.w);
+    const plateCenterY = platePos.y + PLATE_THICKNESS / 2;
+
+    // Create pillar bodies on tilted surface
     const heights = pillarSlots.map(i => pillarHeights[i]);
     const colors = [0xe07040, 0x60b060, 0x5080d0];
     this.pillarBodies = [];
@@ -36,11 +53,16 @@ export class PhysicsSimulation {
       const slot = SLOT_POSITIONS[i];
       const pIdx = pillarSlots[i];
 
+      // Transform slot local position by plate rotation
+      const localPos = new THREE.Vector3(slot.x, PLATE_THICKNESS / 2 + h / 2, slot.z);
+      localPos.applyQuaternion(threeQuat);
+      const worldPos = new THREE.Vector3(platePos.x, platePos.y, platePos.z).add(localPos);
+
       // Cannon body - static pillar (constrained vertically per spec)
       const pillarBody = new CANNON.Body({
-        mass: 0, // static - pillars don't move, they just support
+        mass: 0,
         shape: new CANNON.Cylinder(PILLAR_RADIUS, PILLAR_RADIUS, h, 12),
-        position: new CANNON.Vec3(slot.x, baseY + h / 2, slot.z),
+        position: new CANNON.Vec3(worldPos.x, worldPos.y, worldPos.z),
       });
       this.world.addBody(pillarBody);
       this.pillarBodies.push(pillarBody);
@@ -53,7 +75,7 @@ export class PhysicsSimulation {
         metalness: 0.2,
       });
       const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.set(slot.x, baseY + h / 2, slot.z);
+      mesh.position.copy(worldPos);
       mesh.castShadow = true;
       scene.add(mesh);
       this.pillarMeshes.push(mesh);
@@ -61,13 +83,21 @@ export class PhysicsSimulation {
     }
 
     // Create plate body (dynamic - affected by gravity)
-    const maxH = Math.max(...heights);
-    const plateY = baseY + maxH + PLATE_THICKNESS / 2 + 0.02; // slight gap for physics
+    // Position above the tallest pillar top
+    const pillarTops = [];
+    for (let i = 0; i < 3; i++) {
+      const slot = SLOT_POSITIONS[i];
+      const localTop = new THREE.Vector3(slot.x, PLATE_THICKNESS / 2 + heights[i], slot.z);
+      localTop.applyQuaternion(threeQuat);
+      pillarTops.push(platePos.y + localTop.y);
+    }
+    const maxTopY = Math.max(...pillarTops);
+    const plateY = maxTopY + PLATE_THICKNESS / 2 + 0.02;
 
     this.plateBody = new CANNON.Body({
       mass: 2,
       shape: new CANNON.Cylinder(PLATE_RADIUS, PLATE_RADIUS, PLATE_THICKNESS, 24),
-      position: new CANNON.Vec3(0, plateY, 0),
+      position: new CANNON.Vec3(platePos.x, plateY, platePos.z),
       linearDamping: 0.3,
       angularDamping: 0.3,
     });
@@ -81,13 +111,13 @@ export class PhysicsSimulation {
       metalness: 0.3,
     });
     this.plateMesh = new THREE.Mesh(plateGeo, plateMat);
-    this.plateMesh.position.set(0, plateY, 0);
+    this.plateMesh.position.set(platePos.x, plateY, platePos.z);
     this.plateMesh.castShadow = true;
     this.plateMesh.receiveShadow = true;
     scene.add(this.plateMesh);
     this.meshes.push(this.plateMesh);
 
-    this.baseY = baseY;
+    this.baseY = platePos.y;
     this.heights = heights;
     this.initialPlateY = plateY;
   }
@@ -128,6 +158,15 @@ export class PhysicsSimulation {
     }
 
     return null;
+  }
+
+  getPlateState() {
+    const p = this.plateBody.position;
+    const q = this.plateBody.quaternion;
+    return {
+      position: { x: p.x, y: p.y, z: p.z },
+      quaternion: { x: q.x, y: q.y, z: q.z, w: q.w },
+    };
   }
 
   solidify() {
