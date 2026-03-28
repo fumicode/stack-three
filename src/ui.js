@@ -11,8 +11,29 @@ export class UI {
     this.currentPhaseUI = null;
     this.game.onPhaseChange = (phase) => this.onPhaseChange(phase);
 
+    // Debug skip button (hidden, bottom-right)
+    this._createDebugButton();
+
     // Initial render
     this.showStartScreen();
+  }
+
+  _createDebugButton() {
+    const btn = document.createElement('button');
+    btn.id = 'debug-skip-btn';
+    btn.textContent = '⚙';
+    btn.style.cssText = `
+      position: fixed; bottom: 8px; right: 8px; z-index: 100;
+      width: 32px; height: 32px; font-size: 14px;
+      background: transparent; border: none; color: #fff2;
+      cursor: pointer; opacity: 0.15; pointer-events: auto;
+    `;
+    btn.addEventListener('click', () => {
+      if (this.game.phase === Phase.CLAY_SPLIT) {
+        this.game.debugSkipToEqualPillars();
+      }
+    });
+    document.body.appendChild(btn);
   }
 
   onPhaseChange(phase) {

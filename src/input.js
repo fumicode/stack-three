@@ -3,21 +3,37 @@ import { PILLAR_RADIUS, PILLAR_COLORS, SLOT_POSITIONS } from './pillar.js';
 import { PLATE_THICKNESS } from './tower.js';
 
 export class PillarPlacer {
-  constructor(scene, camera, pillarHeights, towerHeight, onSlotsChange) {
+  constructor(scene, camera, pillarHeights, topPlateState, onSlotsChange) {
     this.scene = scene;
     this.camera = camera;
     this.pillarHeights = pillarHeights;
-    this.towerHeight = towerHeight;
-    this.baseY = PLATE_THICKNESS + towerHeight;
     this.onSlotsChange = onSlotsChange;
+
+    // Base plate position/rotation
+    this.basePos = topPlateState
+      ? new THREE.Vector3(topPlateState.position.x, topPlateState.position.y, topPlateState.position.z)
+      : new THREE.Vector3(0, PLATE_THICKNESS / 2, 0);
+    this.baseQuat = topPlateState
+      ? new THREE.Quaternion(topPlateState.quaternion.x, topPlateState.quaternion.y, topPlateState.quaternion.z, topPlateState.quaternion.w)
+      : new THREE.Quaternion();
+    this.baseY = this.basePos.y;
+
+    // Compute world-space slot positions on tilted plate
+    this.worldSlotPositions = SLOT_POSITIONS.map(slot => {
+      const local = new THREE.Vector3(slot.x, PLATE_THICKNESS / 2, slot.z);
+      local.applyQuaternion(this.baseQuat);
+      return this.basePos.clone().add(local);
+    });
 
     this.raycaster = new THREE.Raycaster();
     this.mouse = new THREE.Vector2();
-    this.plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -this.baseY);
+    // Raycast plane at average slot height
+    const avgY = this.worldSlotPositions.reduce((s, p) => s + p.y, 0) / 3;
+    this.plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -avgY);
 
     // State: which pillar is in which slot
-    this.slots = [null, null, null]; // slot -> pillar index
-    this.dragging = null; // pillar index being dragged
+    this.slots = [null, null, null];
+    this.dragging = null;
     this.dragMesh = null;
 
     // Create pillar meshes (unplaced, sitting to the side)
@@ -36,7 +52,7 @@ export class PillarPlacer {
       const mesh = new THREE.Mesh(geo, mat);
       const startX = -3 + i * 1.5;
       const startZ = 3;
-      mesh.position.set(startX, this.baseY + h / 2, startZ);
+      mesh.position.set(startX, avgY + h / 2, startZ);
       mesh.castShadow = true;
       mesh.userData.pillarIndex = i;
       scene.add(mesh);
@@ -152,7 +168,7 @@ export class PillarPlacer {
     const point = this._getGroundPoint();
     if (!point) return;
     const h = this.pillarHeights[this.dragging];
-    this.pillarMeshes[this.dragging].position.set(point.x, this.baseY + h / 2, point.z);
+    this.pillarMeshes[this.dragging].position.set(point.x, point.y + h / 2, point.z);
   }
 
   _endDrag() {
@@ -166,13 +182,13 @@ export class PillarPlacer {
       return;
     }
 
-    // Check if near a slot
+    // Check if near a slot (using world-space slot positions)
     let placed = false;
     for (let i = 0; i < 3; i++) {
       if (this.slots[i] !== null) continue;
-      const slot = SLOT_POSITIONS[i];
-      const dx = point.x - slot.x;
-      const dz = point.z - slot.z;
+      const wsp = this.worldSlotPositions[i];
+      const dx = point.x - wsp.x;
+      const dz = point.z - wsp.z;
       const dist = Math.sqrt(dx * dx + dz * dz);
       if (dist < 0.6) {
         this._placeInSlot(pIdx, i);
@@ -192,9 +208,9 @@ export class PillarPlacer {
     // Hide original mesh
     this.pillarMeshes[pillarIdx].visible = false;
 
-    // Create placed mesh at slot position
+    // Create placed mesh at world-space slot position
     const h = this.pillarHeights[pillarIdx];
-    const slot = SLOT_POSITIONS[slotIdx];
+    const wsp = this.worldSlotPositions[slotIdx];
     const geo = new THREE.CylinderGeometry(PILLAR_RADIUS, PILLAR_RADIUS, h, 16);
     const mat = new THREE.MeshStandardMaterial({
       color: PILLAR_COLORS[pillarIdx],
@@ -202,7 +218,7 @@ export class PillarPlacer {
       metalness: 0.2,
     });
     const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.set(slot.x, this.baseY + h / 2, slot.z);
+    mesh.position.set(wsp.x, wsp.y + h / 2, wsp.z);
     mesh.castShadow = true;
     mesh.userData.pillarIndex = pillarIdx;
     this.scene.add(mesh);
@@ -220,7 +236,8 @@ export class PillarPlacer {
   _resetPillarPosition(pillarIdx) {
     const h = this.pillarHeights[pillarIdx];
     const pos = this.pillarStartPositions[pillarIdx];
-    this.pillarMeshes[pillarIdx].position.set(pos.x, this.baseY + h / 2, pos.z);
+    const avgY = this.worldSlotPositions.reduce((s, p) => s + p.y, 0) / 3;
+    this.pillarMeshes[pillarIdx].position.set(pos.x, avgY + h / 2, pos.z);
     this.pillarMeshes[pillarIdx].visible = true;
   }
 

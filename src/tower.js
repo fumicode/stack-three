@@ -54,15 +54,41 @@ export class TowerManager {
     this.hideSlots();
   }
 
-  addLayer(layerData, totalTowerHeight) {
+  addLayer(layerData) {
     const group = new THREE.Group();
-    const baseY = PLATE_THICKNESS + totalTowerHeight - layerData.maxHeight - PLATE_THICKNESS;
+    const ps = layerData.plateState;
 
-    // Pillars
+    // Previous plate that pillars stand on
+    // Find the plate below this layer: it's the previous layer's plateState, or base plate
+    // We need to figure out where the pillars were placed.
+    // The pillars stand on the plate below, and the new plateState is the plate on top.
+    // We reconstruct pillar positions from the stored plateState of the layer BELOW.
+    // But simpler: we store the plateState of the TOP plate, so pillars are between
+    // the previous plate and this plateState.
+
+    // For rendering, use the same transform as physics did:
+    // find the previous layer's plateState to get the base
+    const layerIdx = this.layerGroups.length;
+    const prevPlate = layerIdx > 0
+      ? this.layerGroups[layerIdx - 1]?.userData?.plateState
+      : null;
+
+    const basePos = prevPlate
+      ? new THREE.Vector3(prevPlate.position.x, prevPlate.position.y, prevPlate.position.z)
+      : new THREE.Vector3(0, PLATE_THICKNESS / 2, 0);
+    const baseQuat = prevPlate
+      ? new THREE.Quaternion(prevPlate.quaternion.x, prevPlate.quaternion.y, prevPlate.quaternion.z, prevPlate.quaternion.w)
+      : new THREE.Quaternion();
+
+    // Pillars (positioned on the tilted base plate)
     for (let i = 0; i < 3; i++) {
       const h = layerData.heights[i];
       const slot = SLOT_POSITIONS[i];
       const pIdx = layerData.pillarIndices[i];
+
+      const localPos = new THREE.Vector3(slot.x, PLATE_THICKNESS / 2 + h / 2, slot.z);
+      localPos.applyQuaternion(baseQuat);
+      const worldPos = basePos.clone().add(localPos);
 
       const geo = new THREE.CylinderGeometry(PILLAR_RADIUS, PILLAR_RADIUS, h, 16);
       const mat = new THREE.MeshStandardMaterial({
@@ -71,12 +97,12 @@ export class TowerManager {
         metalness: 0.2,
       });
       const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.set(slot.x, baseY + h / 2, slot.z);
+      mesh.position.copy(worldPos);
       mesh.castShadow = true;
       group.add(mesh);
     }
 
-    // Top plate
+    // Top plate (at the position/rotation from physics result)
     const plateMat = new THREE.MeshStandardMaterial({
       color: 0x778899,
       roughness: 0.4,
@@ -84,23 +110,39 @@ export class TowerManager {
     });
     const plateGeo = new THREE.CylinderGeometry(PLATE_RADIUS, PLATE_RADIUS, PLATE_THICKNESS, 48);
     const plate = new THREE.Mesh(plateGeo, plateMat);
-    plate.position.y = baseY + layerData.maxHeight + PLATE_THICKNESS / 2;
+    plate.position.set(ps.position.x, ps.position.y, ps.position.z);
+    plate.quaternion.set(ps.quaternion.x, ps.quaternion.y, ps.quaternion.z, ps.quaternion.w);
     plate.castShadow = true;
     plate.receiveShadow = true;
     group.add(plate);
+
+    // Store plateState on the group for next layer to reference
+    group.userData.plateState = ps;
 
     this.scene.add(group);
     this.layerGroups.push(group);
   }
 
-  showSlots(towerHeight, pillarHeights) {
+  showSlots(topPlateState) {
     this.hideSlots();
 
     this.slotGroup = new THREE.Group();
-    const baseY = PLATE_THICKNESS + towerHeight;
+
+    // Base position/rotation from top plate (or default if first layer)
+    const basePos = topPlateState
+      ? new THREE.Vector3(topPlateState.position.x, topPlateState.position.y, topPlateState.position.z)
+      : new THREE.Vector3(0, PLATE_THICKNESS / 2, 0);
+    const baseQuat = topPlateState
+      ? new THREE.Quaternion(topPlateState.quaternion.x, topPlateState.quaternion.y, topPlateState.quaternion.z, topPlateState.quaternion.w)
+      : new THREE.Quaternion();
 
     for (let i = 0; i < 3; i++) {
       const slot = SLOT_POSITIONS[i];
+      // Transform slot position onto tilted plate surface
+      const localPos = new THREE.Vector3(slot.x, PLATE_THICKNESS / 2 + 0.01, slot.z);
+      localPos.applyQuaternion(baseQuat);
+      const worldPos = basePos.clone().add(localPos);
+
       // Slot indicator (glowing ring)
       const ringGeo = new THREE.RingGeometry(0.15, 0.25, 24);
       const ringMat = new THREE.MeshBasicMaterial({
@@ -110,8 +152,10 @@ export class TowerManager {
         opacity: 0.7,
       });
       const ring = new THREE.Mesh(ringGeo, ringMat);
-      ring.rotation.x = -Math.PI / 2;
-      ring.position.set(slot.x, baseY + 0.01, slot.z);
+      // Orient ring to lie on the tilted plate
+      ring.quaternion.copy(baseQuat);
+      ring.quaternion.multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0)));
+      ring.position.copy(worldPos);
       this.slotGroup.add(ring);
       this.slotMarkers.push(ring);
     }
