@@ -4,8 +4,6 @@ import * as THREE from 'three';
 // 段ごとのスケール定義（何を表示するかは AI が決める）
 // ============================================================
 const SCALE_LEVELS = [
-  { scale: '約2mm',           hint: '肉眼でほぼ見えない微小な世界' },
-  { scale: '約50cm',          hint: '手のひらに乗るサイズ' },
   { scale: '約4m',            hint: '二階建て家屋ほどの高さ' },
   { scale: '約634m',          hint: '超高層建築スケール' },
   { scale: '約3,776m',        hint: '高山スケール' },
@@ -19,13 +17,21 @@ const SCALE_LEVELS = [
 // ============================================================
 // AI 生成（GPT-4o mini → DALL-E 3）
 // ============================================================
-const _cache = new Map(); // layerIndex → Promise<{nameJa, sizeLabel, dataUrl}|null>
 
-async function _generate(layerIndex) {
+/** Promise キャッシュ：重複リクエストを防ぐ */
+const _cache = new Map(); // cacheIdx → Promise
+
+/**
+ * 解決済みキャッシュ：Image オブジェクトまで含む
+ * onLayerAdded 時に同期的に参照して即表示できる
+ */
+const _ready = new Map(); // cacheIdx → { nameJa, sizeLabel, img: HTMLImageElement }
+
+async function _generate(cacheIdx) {
   const apiKey = import.meta.env.OPENAI_API_KEY;
   if (!apiKey) return null;
 
-  const level = SCALE_LEVELS[Math.min(layerIndex, SCALE_LEVELS.length - 1)];
+  const level = SCALE_LEVELS[cacheIdx];
 
   // --- Step 1: GPT-4o mini でオブジェクト＋プロンプトを生成 ---
   const chatRes = await fetch('https://api.openai.com/v1/chat/completions', {
@@ -100,15 +106,37 @@ async function _generate(layerIndex) {
   };
 }
 
+/**
+ * 指定 layer の生成を開始（または既存 Promise を返す）。
+ * 解決後は Image まで読み込んで _ready に格納する。
+ * @param {number} layerIndex
+ */
 function generateLayerContent(layerIndex) {
-  if (_cache.has(layerIndex)) return _cache.get(layerIndex);
-  const p = _generate(layerIndex).catch(() => null);
-  _cache.set(layerIndex, p);
+  const cacheIdx = Math.min(layerIndex, SCALE_LEVELS.length - 1);
+  if (_cache.has(cacheIdx)) return _cache.get(cacheIdx);
+
+  const p = _generate(cacheIdx)
+    .then(result => {
+      if (!result) return null;
+      // Image を事前ロードして _ready に格納
+      return new Promise(resolve => {
+        const img = new Image();
+        img.onload = () => {
+          _ready.set(cacheIdx, { nameJa: result.nameJa, sizeLabel: result.sizeLabel, img });
+          resolve(result);
+        };
+        img.onerror = () => resolve(null);
+        img.src = result.dataUrl;
+      });
+    })
+    .catch(() => null);
+
+  _cache.set(cacheIdx, p);
   return p;
 }
 
 // ============================================================
-// キャンバス描画ユーティリティ（ローディング状態のみ）
+// キャンバス描画ユーティリティ
 // ============================================================
 function drawStars(ctx, w, h, count, seed) {
   const s = seed * 7919;
@@ -139,47 +167,38 @@ function drawLabel(ctx, w, _h, name, sub) {
   ctx.restore();
 }
 
-/** 生成待ち状態のキャンバス描画 */
+/** 生成待ち状態 */
 function paintLoading(ctx, W, H, layerIndex, statusMsg) {
   ctx.clearRect(0, 0, W, H);
-
-  // ダークグラデーション（深みを出す）
-  const depthFactor = Math.min(layerIndex, 9) / 9;
+  const depthFactor = Math.min(layerIndex, 7) / 7;
   const topL = Math.round(8 - depthFactor * 8);
   const grad = ctx.createLinearGradient(0, 0, 0, H);
   grad.addColorStop(0, `rgb(${topL},${topL},${topL + 16})`);
   grad.addColorStop(1, `rgb(${topL + 4},${topL + 4},${topL + 28})`);
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, W, H);
-
-  // 星（段が高いほど多く）
   drawStars(ctx, W, H, 20 + layerIndex * 18, layerIndex + 1);
-
-  // スケール情報
   const level = SCALE_LEVELS[Math.min(layerIndex, SCALE_LEVELS.length - 1)];
   ctx.save();
   ctx.textAlign = 'right';
   ctx.shadowColor = 'rgba(0,0,0,0.9)';
   ctx.shadowBlur = 8;
-  ctx.font = `bold 20px "Helvetica Neue", sans-serif`;
+  ctx.font = 'bold 20px "Helvetica Neue", sans-serif';
   ctx.fillStyle = 'rgba(255,255,255,0.65)';
   ctx.fillText(`第 ${layerIndex + 1} 段`, W - 12, 30);
   ctx.font = '13px "Helvetica Neue", sans-serif';
   ctx.fillStyle = 'rgba(255,255,255,0.38)';
   ctx.fillText(level.scale, W - 12, 48);
-  // ステータスメッセージ（点滅風にするために透明度を変化させてもよいが、
-  // Canvas は静的なのでここでは固定表示）
   ctx.fillStyle = 'rgba(255,210,80,0.55)';
   ctx.fillText(statusMsg, W - 12, 64);
   ctx.shadowBlur = 0;
   ctx.restore();
 }
 
-/** AI 画像をキャンバスに描画してラベルを重ねる */
+/** AI 画像 + ラベル */
 function paintAIResult(ctx, W, H, img, nameJa, sizeLabel) {
   ctx.clearRect(0, 0, W, H);
   ctx.drawImage(img, 0, 0, W, H);
-  // 上端に半透明グラデーションをかけてラベルを読みやすく
   const labelGrad = ctx.createLinearGradient(0, 0, 0, 75);
   labelGrad.addColorStop(0, 'rgba(0,0,0,0.55)');
   labelGrad.addColorStop(1, 'rgba(0,0,0,0)');
@@ -192,9 +211,6 @@ function paintAIResult(ctx, W, H, img, nameJa, sizeLabel) {
 // BackgroundLayer クラス
 // ============================================================
 export class BackgroundLayer {
-  /**
-   * @param {THREE.Scene} scene
-   */
   constructor(scene) {
     this.scene = scene;
     this.group = new THREE.Group();
@@ -203,7 +219,6 @@ export class BackgroundLayer {
     this.scene.add(this.group);
     this.time = 0;
     this.panels = [];
-
     this._createStarfield();
   }
 
@@ -212,14 +227,12 @@ export class BackgroundLayer {
     const canvas = document.createElement('canvas');
     canvas.width = W; canvas.height = H;
     const ctx = canvas.getContext('2d');
-
     const grad = ctx.createLinearGradient(0, 0, 0, H);
     grad.addColorStop(0, '#08081a');
     grad.addColorStop(0.5, '#101026');
     grad.addColorStop(1, '#181832');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, W, H);
-
     for (let i = 0; i < 230; i++) {
       const x = Math.random() * W;
       const y = Math.random() * H;
@@ -230,16 +243,22 @@ export class BackgroundLayer {
       ctx.arc(x, y, r, 0, Math.PI * 2);
       ctx.fill();
     }
-
     const mesh = new THREE.Mesh(
       new THREE.PlaneGeometry(26, 26),
-      new THREE.MeshBasicMaterial({
-        map: new THREE.CanvasTexture(canvas),
-        side: THREE.DoubleSide,
-      }),
+      new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(canvas), side: THREE.DoubleSide }),
     );
     mesh.position.set(0, 10, -4);
     this.group.add(mesh);
+  }
+
+  /**
+   * 指定 layer の画像生成を事前に開始する。
+   * game.js の startClayPhase() から呼ばれ、
+   * プレイヤーが粘土操作をしている間にバックグラウンド生成が走る。
+   * @param {number} layerIndex
+   */
+  prefetch(layerIndex) {
+    generateLayerContent(layerIndex);
   }
 
   /**
@@ -250,20 +269,13 @@ export class BackgroundLayer {
   onLayerAdded(layerIndex, towerHeight) {
     const W = 512, H = 256;
     const canvas = document.createElement('canvas');
-    canvas.width = W;
-    canvas.height = H;
+    canvas.width = W; canvas.height = H;
     const ctx = canvas.getContext('2d');
-
-    // すぐにローディング状態を描画
-    paintLoading(ctx, W, H, layerIndex, 'AI 生成中...');
 
     const texture = new THREE.CanvasTexture(canvas);
     const geo = new THREE.PlaneGeometry(16, 4);
     const mat = new THREE.MeshBasicMaterial({
-      map: texture,
-      transparent: true,
-      opacity: 0.88,
-      side: THREE.DoubleSide,
+      map: texture, transparent: true, opacity: 0.88, side: THREE.DoubleSide,
     });
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.set(0, towerHeight * 0.8 + 1, 0);
@@ -272,42 +284,48 @@ export class BackgroundLayer {
     this.group.add(mesh);
     this.panels.push(mesh);
 
-    // GPT + DALL-E による非同期生成
-    generateLayerContent(layerIndex)
-      .then(result => {
-        if (!result) {
-          paintLoading(ctx, W, H, layerIndex, '生成失敗（APIキーを確認）');
+    // 次の layer の先読みを開始（プレイヤーが次の粘土操作をしている間に生成）
+    generateLayerContent(layerIndex + 1);
+
+    const cacheIdx = Math.min(layerIndex, SCALE_LEVELS.length - 1);
+    const readyNow = _ready.get(cacheIdx);
+
+    if (readyNow) {
+      // 既に Image まで準備済み → 即座に表示
+      paintAIResult(ctx, W, H, readyNow.img, readyNow.nameJa, readyNow.sizeLabel);
+      texture.needsUpdate = true;
+    } else {
+      // まだ生成中 → ローディング表示して到着後に差し替え
+      paintLoading(ctx, W, H, layerIndex, 'AI 生成中...');
+      texture.needsUpdate = true;
+
+      generateLayerContent(layerIndex)
+        .then(() => {
+          const r = _ready.get(cacheIdx);
+          if (r) {
+            paintAIResult(ctx, W, H, r.img, r.nameJa, r.sizeLabel);
+          } else {
+            paintLoading(ctx, W, H, layerIndex, '生成失敗（APIキーを確認）');
+          }
           texture.needsUpdate = true;
-          return;
-        }
-        const img = new Image();
-        img.onload = () => {
-          paintAIResult(ctx, W, H, img, result.nameJa, result.sizeLabel);
+        })
+        .catch(() => {
+          paintLoading(ctx, W, H, layerIndex, '生成エラー');
           texture.needsUpdate = true;
-        };
-        img.src = result.dataUrl;
-      })
-      .catch(() => {
-        paintLoading(ctx, W, H, layerIndex, '生成エラー');
-        texture.needsUpdate = true;
-      });
+        });
+    }
   }
 
-  /**
-   * 毎フレーム呼ばれる
-   */
+  /** 毎フレーム呼ばれる */
   update(dt) {
     this.time += dt;
     for (const panel of this.panels) {
       const i = panel.userData.index;
-      panel.position.y =
-        panel.userData.baseY + Math.sin(this.time * 0.3 + i * 1.5) * 0.08;
+      panel.position.y = panel.userData.baseY + Math.sin(this.time * 0.3 + i * 1.5) * 0.08;
     }
   }
 
-  /**
-   * リセット時に呼ばれる
-   */
+  /** リセット時に呼ばれる */
   reset() {
     while (this.group.children.length > 0) {
       const child = this.group.children[0];
@@ -319,6 +337,10 @@ export class BackgroundLayer {
       }
     }
     this.panels = [];
+    // キャッシュをクリアして layer 0 の先読みを即座に開始
+    _cache.clear();
+    _ready.clear();
+    generateLayerContent(0);
     this._createStarfield();
   }
 }

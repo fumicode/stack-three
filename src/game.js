@@ -77,6 +77,9 @@ export class Game {
     this.regionCanvases = [];
     this.pillarSlots = [null, null, null];
 
+    // 粘土操作中に次の背景画像を先読みしておく
+    this.background.prefetch(this.towerStack.length);
+
     const { canvas, ctx } = generateClayShape(this.level);
     this.clayCanvas = canvas;
     this.clayCtx = ctx;
