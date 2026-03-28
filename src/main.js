@@ -18,11 +18,11 @@ container.appendChild(renderer.domElement);
 // Scene, camera, lights
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x1a1a2e);
-scene.fog = new THREE.Fog(0x1a1a2e, 30, 60);
+scene.fog = new THREE.Fog(0x1a1a2e, 40, 120);
 
-const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
-camera.position.set(0, 8, 14);
-camera.lookAt(0, 2, 0);
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 200);
+camera.position.set(0, 4, 10);
+camera.lookAt(0, 1, 0);
 
 const ambientLight = new THREE.AmbientLight(0x404060, 0.8);
 scene.add(ambientLight);
@@ -32,10 +32,10 @@ dirLight.position.set(5, 12, 8);
 dirLight.castShadow = true;
 dirLight.shadow.mapSize.set(2048, 2048);
 dirLight.shadow.camera.near = 0.5;
-dirLight.shadow.camera.far = 30;
-dirLight.shadow.camera.left = -10;
-dirLight.shadow.camera.right = 10;
-dirLight.shadow.camera.top = 10;
+dirLight.shadow.camera.far = 80;
+dirLight.shadow.camera.left = -15;
+dirLight.shadow.camera.right = 15;
+dirLight.shadow.camera.top = 40;
 dirLight.shadow.camera.bottom = -10;
 scene.add(dirLight);
 
@@ -70,6 +70,13 @@ function animate() {
   game.update(dt);
   background.update(dt);
   ui.update(dt);
+
+  // Keep directional light following the tower top
+  const topY = game.getTowerHeight();
+  dirLight.position.set(5, topY + 12, 8);
+  dirLight.target.position.set(0, topY * 0.5, 0);
+  dirLight.target.updateMatrixWorld();
+
   renderer.render(scene, camera);
 }
 animate();
